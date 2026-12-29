@@ -41,10 +41,10 @@ tr.click:hover { background: #2c2f3a !important; }
 #settings .row { display: flex; align-items: center; gap: 8px; }
 #testNotify { font-size: 11px; padding: 2px 8px; }
 
-body.providers:not(.window) { width: 710px; }
-body.providers.window { min-width: 690px; }
-.providers table { font-variant-numeric: tabular-nums; }
-.providers td.l { max-width: 116px; }
-.providers .interval { background: #738aff0c; cursor: help; }
-.providers th.interval { color: #abbcff; }
-.providers .interval + td, .providers .interval + th { border-left: 1px solid #39393f; }
+body.overview:not(.window) { width: 710px; }
+body.overview.window { min-width: 690px; }
+.overview table { font-variant-numeric: tabular-nums; }
+.overview td.l { max-width: 116px; }
+.overview .interval { background: #738aff0c; cursor: help; }
+.overview th.interval { color: #abbcff; }
+.overview .interval + td, .overview .interval + th { border-left: 1px solid #39393f; }

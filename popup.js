@@ -7,8 +7,8 @@ const normCfg = (c) => {
   return { inWarn, inCrit, outWarn: c.outWarn ?? inWarn, outCrit: c.outCrit ?? inCrit, minOrders: c.minOrders ?? DEFAULTS.minOrders, notify: !!c.notify };
 };
 const TABS = {
-  main: [['providers', 'Провайдеры'], ['methods', 'Методы'], ['currencies', 'Валюты']],
-  detail: [['methods', 'Методы'], ['merchants', 'Мерчанты'], ['terminals', 'Терминалы']],
+  main: [['providers', 'Провайдеры'], ['currencies', 'Валюты']],
+  detail: [['merchants', 'Мерчанты'], ['terminals', 'Терминалы']],
 };
 const IS_WINDOW = new URLSearchParams(location.search).has('window');
 const $ = (id) => document.getElementById(id);
@@ -50,23 +50,24 @@ function deltaCell(cur, prev, kind) {
   return td;
 }
 
-function adminDelta(el, d) {
+function adminDelta(el, d, error) {
   el.className = el.tagName === 'TD' ? 'd' : 'delta';
   el.classList.add(!has(d) || d === 0 ? 'muted' : d > 0 ? 'up' : 'crit');
   el.textContent = has(d) ? (d > 0 ? '▲ ' : d < 0 ? '▼ ' : '') + Math.abs(d).toFixed(2) + '%' : '—';
-  el.title = has(d) ? 'Изменение к прошлому периоду по данным Dashboard' : 'Нет данных для сравнения';
+  el.title = has(d) ? 'Изменение к прошлому периоду по данным Dashboard' : error || 'Нет данных для сравнения';
   return el;
 }
 
 const timeUTC = t => new Date(t).toISOString().slice(11, 16);
 
 function intervalCell(view, row, kind) {
-  const { windows, prev } = view;
+  const windows = view.intervals?.[tab];
+  const prev = view.prev?.[tab]?.[row.key];
   const key = row.key;
   const field = kind === 'in' ? 'payin' : 'payout';
-  if ((!windows || windows.incomplete) && prev?.providers?.[key] &&
-      Math.abs(Date.parse(view.updatedAt) - Date.parse(prev.updatedAt) - STEP_MIN * 60000) < 30000) {
-    const td = deltaCell(row[field], prev.providers[key][field], kind);
+  if ((!windows || windows.incomplete) && prev &&
+      Math.abs(Date.parse(view.updatedAt) - Date.parse(view.prev.updatedAt) - STEP_MIN * 60000) < 30000) {
+    const td = deltaCell(row[field], prev[field], kind);
     td.classList.add('interval');
     td.textContent += '*';
     td.title = 'Нет пары интервалов. Дневная конверсия за два пересчёта. ' + td.title;
@@ -111,15 +112,16 @@ function render() {
   $('title').textContent = watch ? watch.name : 'Cardra · конверсия';
   document.title = watch ? `${watch.name} · Cardra` : 'Cardra · конверсия';
   renderTabs(mode);
-  const clickable = mode === 'main' && tab === 'providers';
-  document.body.classList.toggle('providers', clickable);
+  const main = mode === 'main';
+  const clickable = main && tab === 'providers';
+  document.body.classList.toggle('overview', main);
   for (const th of document.querySelectorAll('th.interval')) {
-    th.hidden = !clickable;
+    th.hidden = !main;
     th.title = 'Последние полные 5 минут к предыдущим 5 минутам, в процентных пунктах';
   }
   for (const th of document.querySelectorAll('th.change')) {
-    th.textContent = clickable ? 'Админка' : 'за 5 мин';
-    th.title = clickable ? 'К прошлому периоду в Dashboard' : 'В процентных пунктах';
+    th.textContent = main ? 'Админка' : 'за 5 мин';
+    th.title = main ? 'К прошлому периоду в Dashboard' : 'В процентных пунктах';
   }
 
   const err = $('error');
@@ -170,11 +172,11 @@ function render() {
       name,
       cell(r.orders.toLocaleString('ru-RU')),
       cell(pct(r.payin)),
-      clickable ? adminDelta(cell(''), r.comparison?.payin) : deltaCell(r.payin, rp && rp.payin, 'in'),
-      ...(clickable ? [intervalCell(view, r, 'in')] : []),
+      main ? adminDelta(cell(''), r.comparison?.payin, r.comparisonError) : deltaCell(r.payin, rp && rp.payin, 'in'),
+      ...(main ? [intervalCell(view, r, 'in')] : []),
       cell(pct(r.payout), !r.payout ? 'muted' : ''),
-      clickable ? adminDelta(cell(''), r.comparison?.payout) : deltaCell(r.payout, rp && rp.payout, 'out'),
-      ...(clickable ? [intervalCell(view, r, 'out')] : []),
+      main ? adminDelta(cell(''), r.comparison?.payout, r.comparisonError) : deltaCell(r.payout, rp && rp.payout, 'out'),
+      ...(main ? [intervalCell(view, r, 'out')] : []),
     );
     tbody.append(tr);
   }
@@ -184,12 +186,13 @@ function render() {
   const hm = (t) => timeUTC(new Date(t).getTime());
   const upd = view.updatedAt ? hm(view.updatedAt) : '—';
   const next = view.updatedAt ? hm(new Date(view.updatedAt).getTime() + STEP_MIN * 60e3) : '—';
-  const end = view.windows?.end;
-  const intervals = !end || view.windows.incomplete
+  const windows = view.intervals?.[tab];
+  const end = windows?.end;
+  const intervals = !end || windows.incomplete
     ? 'Нет пары интервалов. * Изменение дневной конверсии за 5 минут, в п.п.'
-    : (view.windows.delayed ? 'Последний интервал пуст. Предыдущие интервалы: ' : 'Δ 5 мин: ') + timeUTC(end - 300000) + '–' + timeUTC(end) + ' к ' +
+    : (windows.delayed ? 'Последний интервал пуст. Предыдущие интервалы: ' : 'Δ 5 мин: ') + timeUTC(end - 300000) + '–' + timeUTC(end) + ' к ' +
     timeUTC(end - 600000) + '–' + timeUTC(end - 300000) + ' UTC, в п.п. Наведите на значение для деталей';
-  const cmp = clickable ? 'Админка: к прошлому периоду · ' + intervals : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
+  const cmp = main ? 'Админка: к прошлому периоду · ' + intervals : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
   const what = watch ? `Данные админки по провайдеру ${watch.name} за сегодня (UTC)` : 'Данные админки за сегодня (UTC)';
   const hint = clickable ? ' · нажмите на провайдера, чтобы открыть его детали' : '';
   $('footer').textContent = `${what}, пересчёт в ${upd} UTC, следующий ~${next} UTC · ${cmp}${hint}`;

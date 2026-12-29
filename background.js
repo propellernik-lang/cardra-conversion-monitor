@@ -95,11 +95,9 @@ const num = (v) => {
 // Наборы таблиц: общий вид и детали одного провайдера.
 const MAIN_GROUPS = [
   { name: 'providers', agg: 'provider', nameKey: 'provider_name', idKey: 'provider_code' },
-  { name: 'methods', agg: 'business_method', nameKey: 'business_method_name' },
   { name: 'currencies', agg: 'currency', nameKey: 'currency_code' },
 ];
 const DETAIL_GROUPS = [
-  { name: 'methods', agg: 'business_method', nameKey: 'business_method_name' },
   { name: 'merchants', agg: 'merchant', nameKey: 'merchant_name', idKey: 'merchant_id' },
   { name: 'terminals', agg: 'terminal', nameKey: 'terminal_name', idKey: 'terminal_id' },
 ];
@@ -130,6 +128,7 @@ async function fetchTable(params, g, interval = false) {
         key: code || String((g.idKey && it[g.idKey]) || it[g.nameKey] || '?'),
         name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
         ...(g.name === 'providers' && it.provider_id ? { providerId: it.provider_id } : {}),
+        ...(code ? { currencyId: it.currency_id || it.currency?.id } : {}),
         orders: num(it.orders_count),
         payin: interval ? intervalRate(it, 'payin') : num(it.convertion_rate_payin),
         payout: interval ? intervalRate(it, 'payout') : num(it.convertion_rate_payout),
@@ -189,12 +188,12 @@ async function fetchEarlier(range, filter, groups, updatedAt) {
 }
 
 // Два полных окна по времени пересчёта Dashboard, включая переход через полночь.
-async function providerWindows(updatedAt) {
+async function groupWindows(updatedAt, group) {
   const end = Math.floor(Date.parse(updatedAt) / STEP_MS) * STEP_MS;
   if (!Number.isFinite(end)) return null;
   async function read(until) {
     const params = { date_from: iso(new Date(until - STEP_MS)), date_to: iso(new Date(until - 1000)) };
-    const rows = await fetchTable(params, MAIN_GROUPS[0], true);
+    const rows = await fetchTable(params, group, true);
     return Object.fromEntries(rows.map(r => [r.key, r]));
   }
   const [before, current] = await Promise.all([read(end - STEP_MS), read(end)]);
@@ -212,12 +211,9 @@ async function loadView({ range, filter, groups, old, force, now }) {
   const updatedAt = s.updated_at || null;
   const same = old && old.summary && !old.error && old.range && old.range.date_from === range.date_from;
   const needsCurrencies = groups === MAIN_GROUPS && !old?.currencies;
-  const needsComparison = groups === MAIN_GROUPS && old?.providers?.some(r => !r.comparison);
-  if (!force && same && !needsComparison && !needsCurrencies && old.updatedAt === updatedAt) {
+  if (!force && same && !needsCurrencies && old.updatedAt === updatedAt) {
     const cached = { ...old, checkedAt: now.getTime() };
-    if (groups === MAIN_GROUPS && (!old.windows || old.windows.delayed || old.windows.incomplete)) {
-      cached.windows = await providerWindows(updatedAt).catch(() => old.windows || null);
-    }
+    if (groups === MAIN_GROUPS) await loadMetrics(cached);
     return cached;
   }
   const view = { range, checkedAt: now.getTime(), updatedAt, summary: parseSummary(s), prev: null, error: null };
@@ -226,10 +222,7 @@ async function loadView({ range, filter, groups, old, force, now }) {
   if (same) candidate = old.updatedAt !== updatedAt ? compact(old, groups) : (old.prev || null);
   if (prevIsFresh(candidate, updatedAt)) view.prev = candidate;
   else { try { view.prev = await fetchEarlier(range, filter, groups, updatedAt); } catch (e) { view.prev = null; } }
-  if (groups === MAIN_GROUPS) {
-    view.windows = await providerWindows(updatedAt).catch(() => null);
-    await loadComparisons(view);
-  }
+  if (groups === MAIN_GROUPS) await loadMetrics(view);
   return view;
 }
 
@@ -249,19 +242,62 @@ async function providerIds(rows) {
   return ids;
 }
 
-// Используем те же карточки Dashboard, что и при выборе провайдера в админке.
-async function loadComparisons(view) {
-  const rows = view.providers;
-  const ids = await providerIds(rows).catch(() => ({}));
+// Независимые интервалы и карточки Dashboard для каждой вкладки.
+async function loadMetrics(view) {
+  view.intervals = { ...view.intervals };
+  for (const group of MAIN_GROUPS) {
+    const rows = view[group.name];
+    if (!rows?.length) continue;
+    const old = view.intervals[group.name];
+    if (!old || old.delayed || old.incomplete) {
+      view.intervals[group.name] = await groupWindows(view.updatedAt, group).catch(() => old || null);
+    }
+    const missing = rows.filter(row => !row.comparison);
+    if (missing.length) await loadComparisons(view.range, missing, group);
+  }
+}
+
+async function currencyIds(rows) {
+  const { currencyIdsByCode = {} } = await chrome.storage.local.get('currencyIdsByCode');
+  const ids = { ...currencyIdsByCode };
+  for (const r of rows) if (r.currencyId) ids[r.key] = r.currencyId;
+  for (let page = 1; page <= 20 && rows.some(r => !ids[r.key]); page++) {
+    const j = await apiPost('admin/currencies/list', { page, page_size: 100 });
+    const items = j.data?.items || j.data || [];
+    for (const item of items) {
+      const code = item.code || item.currency_code || item.name;
+      if (code) ids[String(code).toUpperCase()] = item.id || item.currency_id;
+    }
+    const meta = j.meta?.pagination;
+    if (!items.length || !meta || page * (meta.page_size || items.length) >= meta.total) break;
+  }
+  if (rows.some(r => ids[r.key] !== currencyIdsByCode[r.key])) await chrome.storage.local.set({ currencyIdsByCode: ids });
+  return ids;
+}
+
+async function loadComparisons(range, rows, group) {
+  const currency = group.name === 'currencies';
+  const ids = await (currency ? currencyIds(rows) : providerIds(rows)).catch(e => {
+    for (const r of rows) r.comparisonError = e.message;
+    return {};
+  });
   async function compare(row) {
-    const id = row.providerId || ids[row.key];
-    if (!id) return;
+    const id = (currency ? row.currencyId : row.providerId) || ids[row.key];
+    if (!id) {
+      row.comparisonError ||= 'Нет идентификатора для фильтра Dashboard';
+      return;
+    }
+    delete row.comparisonError;
     try {
-      const { data } = await apiPost('admin/dashboard/summary', { ...view.range, provider_ids: [id] });
+      const filter = currency ? { currency_ids: [id] } : { provider_ids: [id] };
+      const { data } = await apiPost('admin/dashboard/summary', { ...range, ...filter });
       const s = parseSummary(data);
-      if (s.orders !== row.orders || s.payin !== row.payin || s.payout !== row.payout) return;
+      if (s.orders !== row.orders || s.payin !== row.payin || s.payout !== row.payout) {
+        row.comparisonError = 'Сводка и таблица Dashboard расходятся';
+        return;
+      }
       row.comparison = { payin: s.payinDelta, payout: s.payoutDelta };
-    } catch { /* При сбое оставляем прочерк и повторяем запрос при следующей проверке. */ }
+    } catch (error) { row.comparisonError = error.message; }
   }
   for (let i = 0; i < rows.length; i += 3) {
     await Promise.all(rows.slice(i, i + 3).map(compare));
