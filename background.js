@@ -1,0 +1,377 @@
+// Cardra Conversion Monitor: конверсия из Dashboard админки (настройки по умолчанию: сегодня, UTC) и цветной значок.
+const API = 'https://cardra.com/api/v2/';
+const ADMIN_TABS = 'https://cardra.com/admin*';
+const DEFAULTS = { inWarn: 1, inCrit: 3, outWarn: 1, outCrit: 3, minOrders: 30 }; // пороги падения за один пересчёт (5 минут), в п.п.
+const POLL_MINUTES = 1;     // раз в минуту проверяем, пересчитала ли админка Dashboard
+const STEP_MS = 5 * 60e3;   // шаг пересчёта Dashboard
+const COLORS = { ok: '#1f9d55', warn: '#d9a400', crit: '#d93025', off: '#6b7280' };
+
+async function getCfg() {
+  const { cfg } = await chrome.storage.local.get('cfg');
+  const c = cfg || {};
+  // Перенос старых настроек (общие пороги только для pay-in).
+  const inWarn = c.inWarn ?? c.dropWarn ?? DEFAULTS.inWarn;
+  const inCrit = c.inCrit ?? c.dropCrit ?? DEFAULTS.inCrit;
+  return {
+    inWarn, inCrit,
+    outWarn: c.outWarn ?? inWarn,
+    outCrit: c.outCrit ?? inCrit,
+    minOrders: c.minOrders ?? DEFAULTS.minOrders,
+    notify: !!c.notify,
+  };
+}
+
+const iso = (d) => d.toISOString().slice(0, 19) + 'Z';
+
+// Период Dashboard по умолчанию: текущие сутки по UTC.
+function dayRange(now = new Date()) {
+  const day = now.toISOString().slice(0, 10);
+  return { date_from: day + 'T00:00:00Z', date_to: day + 'T23:59:59Z' };
+}
+
+class ApiError extends Error {
+  constructor(kind, message) { super(message); this.kind = kind; }
+}
+
+async function directPost(path, body) {
+  const r = await fetch(API + path, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  let json = null;
+  try { json = await r.json(); } catch (e) { /* не JSON */ }
+  return { status: r.status, json };
+}
+
+// Запасной путь: выполнить запрос из открытой вкладки админки (если сервер не принимает запросы от расширения).
+async function tabPost(path, body) {
+  const tabs = await chrome.tabs.query({ url: ADMIN_TABS });
+  for (const tab of tabs) {
+    try {
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        args: [API + path, body],
+        func: async (url, payload) => {
+          const r = await fetch(url, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          let json = null;
+          try { json = await r.json(); } catch (e) { /* не JSON */ }
+          return { status: r.status, json };
+        },
+      });
+      if (res && res.result) return res.result;
+    } catch (e) { /* вкладка недоступна, пробуем следующую */ }
+  }
+  return null;
+}
+
+async function apiPost(path, body) {
+  let res = null;
+  try { res = await directPost(path, body); } catch (e) { res = null; }
+  if (!res || res.status === 401 || res.status === 403 || !res.json) {
+    const viaTab = await tabPost(path, body);
+    if (viaTab) res = viaTab;
+  }
+  if (!res) throw new ApiError('network', 'Нет связи с cardra.com');
+  if (res.status === 401 || res.status === 403) throw new ApiError('auth', 'Нужно войти в админку Cardra');
+  if (!res.json || res.json.success !== true) {
+    const msg = (res.json && res.json.message) || ('HTTP ' + res.status);
+    throw new ApiError('api', 'Ошибка API: ' + msg);
+  }
+  return res.json;
+}
+
+const num = (v) => {
+  const n = parseFloat(v);
+  return Number.isFinite(n) ? n : 0;
+};
+
+// Наборы таблиц: общий вид и детали одного провайдера.
+const MAIN_GROUPS = [
+  { name: 'providers', agg: 'provider', nameKey: 'provider_name', idKey: 'provider_code' },
+  { name: 'methods', agg: 'business_method', nameKey: 'business_method_name' },
+  { name: 'currencies', agg: 'currency', nameKey: 'currency_code' },
+];
+const DETAIL_GROUPS = [
+  { name: 'methods', agg: 'business_method', nameKey: 'business_method_name' },
+  { name: 'merchants', agg: 'merchant', nameKey: 'merchant_name', idKey: 'merchant_id' },
+  { name: 'terminals', agg: 'terminal', nameKey: 'terminal_name', idKey: 'terminal_id' },
+];
+
+async function fetchTable(params, g) {
+  const rows = [];
+  for (let page = 1; page <= 20; page++) {
+    const j = await apiPost('admin/dashboard/aggregation-table', { ...params, aggregation: g.agg, currency: 'usdt', page });
+    if (g.name === 'currencies' && !Array.isArray(j.data?.items)) {
+      throw new Error('Нет таблицы валют в ответе Cardra');
+    }
+    const items = (j.data && j.data.items) || [];
+    for (const it of items) {
+      let code;
+      if (g.name === 'currencies') {
+        const value = it.currency_code || it.currency?.code || it.currency || it.currency_name;
+        if (typeof value !== 'string' || !value.trim()) throw new Error('Не удалось определить валюту');
+        code = value.trim().toUpperCase();
+      }
+      rows.push({
+        key: code || String((g.idKey && it[g.idKey]) || it[g.nameKey] || '?'),
+        name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
+        orders: num(it.orders_count),
+        payin: num(it.convertion_rate_payin),
+        payout: num(it.convertion_rate_payout),
+      });
+    }
+    const p = j.meta && j.meta.pagination;
+    if (!p || !items.length || page * (p.page_size || items.length) >= (p.total || 0)) break;
+  }
+  return rows.filter((r) => r.orders > 0).sort((a, b) => b.orders - a.orders);
+}
+
+function parseSummary(s) {
+  const f = (o) => ({ value: num(o && o.value), delta: num(o && o.delta_percent) });
+  const oc = f(s.orders_count); const pi = f(s.convertion_payin); const po = f(s.convertion_payout);
+  return { orders: oc.value, ordersDelta: oc.delta, payin: pi.value, payinDelta: pi.delta, payout: po.value, payoutDelta: po.delta };
+}
+
+const toMap = (rows) => Object.fromEntries(rows.map((r) => [r.key, { payin: r.payin, payout: r.payout }]));
+
+// Сжатый замер для стрелок «за 5 минут».
+function compact(view, groups) {
+  const c = { updatedAt: view.updatedAt, summary: { payin: view.summary.payin, payout: view.summary.payout } };
+  for (const g of groups) c[g.name] = toMap(view[g.name] || []);
+  return c;
+}
+
+// Подходит ли сохранённый замер: он должен быть от предыдущего пересчёта админки (около 5 минут назад).
+function prevIsFresh(prev, updatedAt) {
+  if (!prev || !prev.updatedAt || !updatedAt) return false;
+  const age = new Date(updatedAt).getTime() - new Date(prev.updatedAt).getTime();
+  return age >= 3 * 60e3 && age <= 8 * 60e3;
+}
+
+// Ошибка дополнительной таблицы не должна останавливать мониторинг провайдеров.
+async function loadTables(view, params, groups) {
+  for (const g of groups) {
+    try {
+      view[g.name] = await fetchTable(params, g);
+    } catch (error) {
+      if (g.name !== 'currencies') throw error;
+      view.currencyError = error.message;
+    }
+  }
+}
+
+// Первый запуск или перерыв: те же сутки, но по состоянию на 5 минут раньше.
+async function fetchEarlier(range, filter, groups, updatedAt) {
+  const end = new Date(new Date(updatedAt).getTime() - STEP_MS);
+  if (iso(end) <= range.date_from) return null;
+  const params = { date_from: range.date_from, date_to: iso(end), ...filter };
+  const view = { updatedAt: end.toISOString(), summary: parseSummary((await apiPost('admin/dashboard/summary', params)).data) };
+  await loadTables(view, params, groups);
+  return compact(view, groups);
+}
+
+// Загружает один вид (вся платформа или один провайдер). Если админка не пересчитала данные, возвращает старый.
+async function loadView({ range, filter, groups, old, force, now }) {
+  const params = { ...range, ...filter };
+  const s = (await apiPost('admin/dashboard/summary', params)).data;
+  const updatedAt = s.updated_at || null;
+  const same = old && old.summary && !old.error && old.range && old.range.date_from === range.date_from;
+  const needsCurrencies = groups === MAIN_GROUPS && !old?.currencies;
+  if (!force && same && !needsCurrencies && old.updatedAt === updatedAt) return { ...old, checkedAt: now.getTime() };
+  const view = { range, checkedAt: now.getTime(), updatedAt, summary: parseSummary(s), prev: null, error: null };
+  await loadTables(view, params, groups);
+  let candidate = null;
+  if (same) candidate = old.updatedAt !== updatedAt ? compact(old, groups) : (old.prev || null);
+  if (prevIsFresh(candidate, updatedAt)) view.prev = candidate;
+  else { try { view.prev = await fetchEarlier(range, filter, groups, updatedAt); } catch (e) { view.prev = null; } }
+  return view;
+}
+
+async function providerId(code) {
+  let { provIds } = await chrome.storage.local.get('provIds');
+  if (!provIds || !provIds[code]) {
+    const j = await apiPost('admin/providers/list', { page: 1, page_size: 100 });
+    const items = (j.data && (j.data.items || j.data)) || [];
+    provIds = Object.fromEntries(items.map((p) => [String(p.provider_code), p.id]));
+    await chrome.storage.local.set({ provIds });
+  }
+  return provIds[code] || null;
+}
+
+const round2 = (v) => Math.round(v * 100) / 100;
+
+// Уровень по изменению конверсии за один пересчёт (в п.п.): важны только падения.
+function levelOf(change, warn, crit) {
+  if (change <= -crit) return 'crit';
+  if (change <= -warn) return 'warn';
+  return 'ok';
+}
+
+const RANK = { ok: 0, warn: 1, crit: 2 };
+const worst = (a, b) => (RANK[b] > RANK[a] ? b : a);
+
+function pairLevel(cur, prev, cfg) {
+  return worst(
+    levelOf(cur.payin - prev.payin, cfg.inWarn, cfg.inCrit),
+    levelOf(cur.payout - prev.payout, cfg.outWarn, cfg.outCrit),
+  );
+}
+
+// Цвет значка: самое сильное падение pay-in или pay-out среди общей конверсии и провайдеров с достаточным числом заказов.
+function overallLevel(snap, cfg) {
+  const prev = snap.prev;
+  if (!prev || !prev.summary) return null;
+  let level = pairLevel(snap.summary, prev.summary, cfg);
+  for (const r of snap.providers) {
+    const p = prev.providers[r.key];
+    if (!p || r.orders < cfg.minOrders) continue;
+    level = worst(level, pairLevel(r, p, cfg));
+  }
+  return level;
+}
+
+// Резкие падения (до красного порога) за последний пересчёт: общая конверсия и провайдеры с достаточным числом заказов.
+function findDrops(snap, cfg) {
+  const prev = snap.prev;
+  const out = [];
+  if (!prev || !prev.summary) return out;
+  const check = (name, cur, p) => {
+    for (const [field, label, crit] of [['payin', 'pay-in', cfg.inCrit], ['payout', 'pay-out', cfg.outCrit]]) {
+      const d = round2(cur[field] - p[field]);
+      if (d <= -crit) out.push({ name, label, from: p[field], to: cur[field], d });
+    }
+  };
+  check('Вся платформа', snap.summary, prev.summary);
+  for (const r of snap.providers) {
+    const p = prev.providers[r.key];
+    if (p && r.orders >= cfg.minOrders) check(r.name, r, p);
+  }
+  return out.sort((a, b) => a.d - b.d);
+}
+
+function showNotification(title, message) {
+  chrome.notifications.create('ccm-' + Date.now(), {
+    type: 'basic', iconUrl: chrome.runtime.getURL('icons/128.png'), title, message, priority: 2,
+  });
+}
+
+function notifyDrops(drops) {
+  const lines = drops.slice(0, 4).map((x) => `${x.name} ${x.label}: ${x.from}% → ${x.to}% (${x.d} п.п.)`);
+  if (drops.length > 4) lines.push(`и ещё ${drops.length - 4}`);
+  showNotification('Cardra: резкое падение конверсии за 5 минут', lines.join('\n'));
+}
+
+async function setBadge(text, color, title) {
+  await chrome.action.setBadgeText({ text });
+  await chrome.action.setBadgeBackgroundColor({ color });
+  if (chrome.action.setBadgeTextColor) await chrome.action.setBadgeTextColor({ color: '#ffffff' });
+  await chrome.action.setTitle({ title });
+}
+
+// На значке: изменение общей конверсии pay-in за 5 минут.
+function badgeText(d) {
+  const a = Math.abs(d);
+  const t = a >= 10 ? String(Math.round(a)) : a.toFixed(1);
+  if (parseFloat(t) === 0) return '0';
+  return (d > 0 ? '+' : '-') + t;
+}
+
+async function paint(snap, cfg) {
+  const level = overallLevel(snap, cfg);
+  const now = `Cardra pay-in ${snap.summary.payin}% · pay-out ${snap.summary.payout}%`;
+  if (!level) { await setBadge('…', COLORS.off, now + ' · изменение появится после пересчёта'); return null; }
+  const d = round2(snap.summary.payin - snap.prev.summary.payin);
+  const o = round2(snap.summary.payout - snap.prev.summary.payout);
+  const sg = (v) => (v > 0 ? '+' : '') + v;
+  await setBadge(badgeText(d), COLORS[level], `${now} · за 5 минут: pay-in ${sg(d)} п.п., pay-out ${sg(o)} п.п.`);
+  return level;
+}
+
+let running = null;
+function refresh(force) {
+  if (!running) running = doRefresh(force).finally(() => { running = null; });
+  return running;
+}
+
+async function refreshDetail(force, now) {
+  const { watch, detail: old } = await chrome.storage.local.get(['watch', 'detail']);
+  if (!watch) return null;
+  const mine = old && old.key === watch.key ? old : null;
+  try {
+    const id = await providerId(watch.key);
+    if (!id) throw new ApiError('api', 'Провайдер не найден в админке');
+    const view = await loadView({ range: dayRange(now), filter: { provider_ids: [id] }, groups: DETAIL_GROUPS, old: mine, force, now });
+    const detail = { ...view, key: watch.key, name: watch.name };
+    await chrome.storage.local.set({ detail });
+    return detail;
+  } catch (e) {
+    const error = { kind: e.kind || 'unknown', message: e.message || String(e), at: Date.now() };
+    await chrome.storage.local.set({ detail: { ...(mine || {}), key: watch.key, name: watch.name, error } });
+    return null;
+  }
+}
+
+async function doRefresh(force) {
+  const cfg = await getCfg();
+  const { snap: old } = await chrome.storage.local.get('snap');
+  const now = new Date();
+  let snap = null;
+  try {
+    snap = await loadView({ range: dayRange(now), filter: {}, groups: MAIN_GROUPS, old, force, now });
+    snap.level = await paint(snap, cfg);
+    await chrome.storage.local.set({ snap });
+    // Уведомление один раз на каждый новый пересчёт админки.
+    const fresh = old && old.updatedAt && old.updatedAt !== snap.updatedAt;
+    if (cfg.notify && fresh) {
+      const drops = findDrops(snap, cfg);
+      if (drops.length) notifyDrops(drops);
+    }
+  } catch (e) {
+    const error = { kind: e.kind || 'unknown', message: e.message || String(e), at: Date.now() };
+    await chrome.storage.local.set({ snap: { ...(old || {}), error } });
+    await setBadge(error.kind === 'auth' ? '?' : '!', COLORS.off, error.message);
+    return null;
+  }
+  await refreshDetail(force, now);
+  return snap;
+}
+
+function schedule() {
+  chrome.alarms.create('poll', { periodInMinutes: POLL_MINUTES, delayInMinutes: 0.1 });
+}
+
+chrome.runtime.onInstalled.addListener(() => { chrome.storage.local.remove(['snap', 'detail', 'cps', 'hist']); schedule(); });
+chrome.runtime.onStartup.addListener(schedule);
+chrome.notifications.onClicked.addListener((id) => {
+  chrome.notifications.clear(id);
+  chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 520, height: 680 });
+});
+chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'poll') refresh(false); });
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg) return false;
+  if (msg.type === 'refresh') {
+    refresh(!!msg.force).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  if (msg.type === 'testNotify') {
+    showNotification('Cardra: проверка уведомлений', 'Так будет выглядеть уведомление о резком падении конверсии.');
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === 'watch') {
+    // Открыть детали провайдера (key = код провайдера) или вернуться к общему виду (key пустой).
+    const set = msg.key ? chrome.storage.local.set({ watch: { key: msg.key, name: msg.name } }) : chrome.storage.local.remove(['watch', 'detail']);
+    set.then(() => (msg.key ? refreshDetail(false, new Date()) : null)).then(() => sendResponse({ ok: true }));
+    return true;
+  }
+  return false;
+});
+
+if (typeof module !== 'undefined') module.exports = { dayRange, levelOf, overallLevel, refresh, refreshDetail, prevIsFresh, badgeText, findDrops };

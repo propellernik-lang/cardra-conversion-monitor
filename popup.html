@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Cardra · конверсия</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <button id="back" title="Ко всем провайдерам" hidden>←</button>
+    <div class="title" id="title">Cardra · конверсия</div>
+    <button id="pop" title="Открыть в отдельном окне">⧉</button>
+    <button id="refresh" title="Обновить">↻</button>
+    <button id="gear" title="Настройки">⚙</button>
+  </header>
+
+  <div id="error" class="error" hidden></div>
+
+  <section class="cards">
+    <div class="card"><div class="lbl">Pay-in</div><div class="val" id="payin">–</div><div class="delta" id="payinDelta"></div></div>
+    <div class="card"><div class="lbl">Pay-out</div><div class="val" id="payout">–</div><div class="delta" id="payoutDelta"></div></div>
+    <div class="card"><div class="lbl">Заказы</div><div class="val" id="orders">–</div><div class="delta" id="ordersDelta"></div></div>
+  </section>
+
+  <nav id="tabs"></nav>
+
+  <table>
+    <thead><tr><th class="l">Название</th><th>Заказы</th><th>Pay-in</th><th>за 5 мин</th><th>Pay-out</th><th>за 5 мин</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="empty" class="muted" hidden>За период заказов нет</div>
+
+  <section id="settings" hidden>
+    <div class="grid">
+      <span></span><span class="muted">Жёлтый</span><span class="muted">Красный</span>
+      <span>Pay-in упал за 5 мин на, п.п.</span><input type="number" id="inWarn" min="0" max="100" step="0.1"><input type="number" id="inCrit" min="0" max="100" step="0.1">
+      <span>Pay-out упал за 5 мин на, п.п.</span><input type="number" id="outWarn" min="0" max="100" step="0.1"><input type="number" id="outCrit" min="0" max="100" step="0.1">
+    </div>
+    <label>Учитывать провайдера от, заказов за сегодня <input type="number" id="minOrders" min="0"></label>
+    <label>Пуш-уведомление при падении до красного порога
+      <span class="row"><button id="testNotify" type="button" title="Показать пробное уведомление">Проверить</button><input type="checkbox" id="notify"></span>
+    </label>
+    <button id="save">Сохранить</button>
+  </section>
+
+  <footer class="muted" id="footer"></footer>
+  <script src="popup.js"></script>
+</body>
+</html>
