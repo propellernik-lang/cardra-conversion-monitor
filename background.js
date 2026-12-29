@@ -104,10 +104,17 @@ const DETAIL_GROUPS = [
   { name: 'terminals', agg: 'terminal', nameKey: 'terminal_name', idKey: 'terminal_id' },
 ];
 
-async function fetchTable(params, g) {
+function intervalRate(item, side) {
+  const n = item['orders_count_' + side] ?? item[side + '_orders_count'];
+  const rate = parseFloat(item['convertion_rate_' + side]);
+  return (n != null && Number(n) === 0) || !Number.isFinite(rate) ? null : rate;
+}
+
+async function fetchTable(params, g, interval = false) {
   const rows = [];
   for (let page = 1; page <= 20; page++) {
     const j = await apiPost('admin/dashboard/aggregation-table', { ...params, aggregation: g.agg, currency: 'usdt', page });
+    if (interval && !Array.isArray(j.data?.items)) throw new Error('Нет данных за интервал');
     if (g.name === 'currencies' && !Array.isArray(j.data?.items)) {
       throw new Error('Нет таблицы валют в ответе Cardra');
     }
@@ -124,8 +131,8 @@ async function fetchTable(params, g) {
         name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
         ...(g.name === 'providers' && it.provider_id ? { providerId: it.provider_id } : {}),
         orders: num(it.orders_count),
-        payin: num(it.convertion_rate_payin),
-        payout: num(it.convertion_rate_payout),
+        payin: interval ? intervalRate(it, 'payin') : num(it.convertion_rate_payin),
+        payout: interval ? intervalRate(it, 'payout') : num(it.convertion_rate_payout),
       });
     }
     const p = j.meta && j.meta.pagination;
@@ -181,6 +188,23 @@ async function fetchEarlier(range, filter, groups, updatedAt) {
   return compact(view, groups);
 }
 
+// Два полных окна по времени пересчёта Dashboard, включая переход через полночь.
+async function providerWindows(updatedAt) {
+  const end = Math.floor(Date.parse(updatedAt) / STEP_MS) * STEP_MS;
+  if (!Number.isFinite(end)) return null;
+  async function read(until) {
+    const params = { date_from: iso(new Date(until - STEP_MS)), date_to: iso(new Date(until - 1000)) };
+    const rows = await fetchTable(params, MAIN_GROUPS[0], true);
+    return Object.fromEntries(rows.map(r => [r.key, r]));
+  }
+  const [before, current] = await Promise.all([read(end - STEP_MS), read(end)]);
+  if (!Object.keys(current).length && Object.keys(before).length) {
+    const earlier = await read(end - 2 * STEP_MS);
+    if (Object.keys(earlier).length) return { end: end - STEP_MS, before: earlier, current: before, delayed: true };
+  }
+  return { end, before, current, incomplete: !Object.keys(before).length || !Object.keys(current).length };
+}
+
 // Загружает один вид (вся платформа или один провайдер). Если админка не пересчитала данные, возвращает старый.
 async function loadView({ range, filter, groups, old, force, now }) {
   const params = { ...range, ...filter };
@@ -189,14 +213,23 @@ async function loadView({ range, filter, groups, old, force, now }) {
   const same = old && old.summary && !old.error && old.range && old.range.date_from === range.date_from;
   const needsCurrencies = groups === MAIN_GROUPS && !old?.currencies;
   const needsComparison = groups === MAIN_GROUPS && old?.providers?.some(r => !r.comparison);
-  if (!force && same && !needsComparison && !needsCurrencies && old.updatedAt === updatedAt) return { ...old, checkedAt: now.getTime() };
+  if (!force && same && !needsComparison && !needsCurrencies && old.updatedAt === updatedAt) {
+    const cached = { ...old, checkedAt: now.getTime() };
+    if (groups === MAIN_GROUPS && (!old.windows || old.windows.delayed || old.windows.incomplete)) {
+      cached.windows = await providerWindows(updatedAt).catch(() => old.windows || null);
+    }
+    return cached;
+  }
   const view = { range, checkedAt: now.getTime(), updatedAt, summary: parseSummary(s), prev: null, error: null };
   await loadTables(view, params, groups);
   let candidate = null;
   if (same) candidate = old.updatedAt !== updatedAt ? compact(old, groups) : (old.prev || null);
   if (prevIsFresh(candidate, updatedAt)) view.prev = candidate;
   else { try { view.prev = await fetchEarlier(range, filter, groups, updatedAt); } catch (e) { view.prev = null; } }
-  if (groups === MAIN_GROUPS) await loadComparisons(view);
+  if (groups === MAIN_GROUPS) {
+    view.windows = await providerWindows(updatedAt).catch(() => null);
+    await loadComparisons(view);
+  }
   return view;
 }
 
@@ -381,7 +414,7 @@ chrome.runtime.onInstalled.addListener(() => { chrome.storage.local.remove(['sna
 chrome.runtime.onStartup.addListener(schedule);
 chrome.notifications.onClicked.addListener((id) => {
   chrome.notifications.clear(id);
-  chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 520, height: 680 });
+  chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 740, height: 680 });
 });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'poll') refresh(false); });
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

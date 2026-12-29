@@ -58,6 +58,33 @@ function adminDelta(el, d) {
   return el;
 }
 
+const timeUTC = t => new Date(t).toISOString().slice(11, 16);
+
+function intervalCell(view, row, kind) {
+  const { windows, prev } = view;
+  const key = row.key;
+  const field = kind === 'in' ? 'payin' : 'payout';
+  if ((!windows || windows.incomplete) && prev?.providers?.[key] &&
+      Math.abs(Date.parse(view.updatedAt) - Date.parse(prev.updatedAt) - STEP_MIN * 60000) < 30000) {
+    const td = deltaCell(row[field], prev.providers[key][field], kind);
+    td.classList.add('interval');
+    td.textContent += '*';
+    td.title = 'Нет пары интервалов. Дневная конверсия за два пересчёта. ' + td.title;
+    return td;
+  }
+  const a = windows?.before[key], b = windows?.current[key];
+  const td = deltaCell(b?.[field], a?.[field], kind);
+  td.classList.add('interval');
+  if (!has(a?.[field]) || !has(b?.[field])) td.textContent = '—';
+  if (windows) {
+    const mid = windows.end - STEP_MIN * 60000;
+    const describe = (start, row) => timeUTC(start) + '–' + timeUTC(start + STEP_MIN * 60000)
+      + ' UTC: ' + pct(row?.[field]) + ' · всего заказов: ' + (row?.orders || 0);
+    td.title = describe(mid - STEP_MIN * 60000, a) + '\n' + describe(mid, b);
+  }
+  return td;
+}
+
 function renderTabs(mode) {
   const list = TABS[mode];
   if (!list.some(([k]) => k === tab)) tab = list[0][0];
@@ -85,8 +112,13 @@ function render() {
   document.title = watch ? `${watch.name} · Cardra` : 'Cardra · конверсия';
   renderTabs(mode);
   const clickable = mode === 'main' && tab === 'providers';
+  document.body.classList.toggle('providers', clickable);
+  for (const th of document.querySelectorAll('th.interval')) {
+    th.hidden = !clickable;
+    th.title = 'Последние полные 5 минут к предыдущим 5 минутам, в процентных пунктах';
+  }
   for (const th of document.querySelectorAll('th.change')) {
-    th.textContent = clickable ? 'К прошлому' : 'за 5 мин';
+    th.textContent = clickable ? 'Админка' : 'за 5 мин';
     th.title = clickable ? 'К прошлому периоду в Dashboard' : 'В процентных пунктах';
   }
 
@@ -139,21 +171,28 @@ function render() {
       cell(r.orders.toLocaleString('ru-RU')),
       cell(pct(r.payin)),
       clickable ? adminDelta(cell(''), r.comparison?.payin) : deltaCell(r.payin, rp && rp.payin, 'in'),
+      ...(clickable ? [intervalCell(view, r, 'in')] : []),
       cell(pct(r.payout), !r.payout ? 'muted' : ''),
       clickable ? adminDelta(cell(''), r.comparison?.payout) : deltaCell(r.payout, rp && rp.payout, 'out'),
+      ...(clickable ? [intervalCell(view, r, 'out')] : []),
     );
     tbody.append(tr);
   }
   $('empty').hidden = rows.length > 0 || !!currencyError;
   document.querySelector('th.l').textContent = tab === 'currencies' ? 'Валюта' : 'Название';
 
-  const hm = (t) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+  const hm = (t) => timeUTC(new Date(t).getTime());
   const upd = view.updatedAt ? hm(view.updatedAt) : '—';
   const next = view.updatedAt ? hm(new Date(view.updatedAt).getTime() + STEP_MIN * 60e3) : '—';
-  const cmp = clickable ? 'изменения к прошлому периоду по данным Dashboard' : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
+  const end = view.windows?.end;
+  const intervals = !end || view.windows.incomplete
+    ? 'Нет пары интервалов. * Изменение дневной конверсии за 5 минут, в п.п.'
+    : (view.windows.delayed ? 'Последний интервал пуст. Предыдущие интервалы: ' : 'Δ 5 мин: ') + timeUTC(end - 300000) + '–' + timeUTC(end) + ' к ' +
+    timeUTC(end - 600000) + '–' + timeUTC(end - 300000) + ' UTC, в п.п. Наведите на значение для деталей';
+  const cmp = clickable ? 'Админка: к прошлому периоду · ' + intervals : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
   const what = watch ? `Данные админки по провайдеру ${watch.name} за сегодня (UTC)` : 'Данные админки за сегодня (UTC)';
   const hint = clickable ? ' · нажмите на провайдера, чтобы открыть его детали' : '';
-  $('footer').textContent = `${what}, пересчёт в ${upd}, следующий ~${next} · ${cmp}${hint}`;
+  $('footer').textContent = `${what}, пересчёт в ${upd} UTC, следующий ~${next} UTC · ${cmp}${hint}`;
 }
 
 async function load() {
@@ -188,7 +227,7 @@ $('back').addEventListener('click', () => setWatch(null));
 $('refresh').addEventListener('click', () => refresh(true));
 $('gear').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
 $('pop').addEventListener('click', async () => {
-  await chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 520, height: 680 });
+  await chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 740, height: 680 });
   window.close();
 });
 $('testNotify').addEventListener('click', () => send({ type: 'testNotify' }));

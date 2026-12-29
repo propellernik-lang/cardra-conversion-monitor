@@ -40,3 +40,11 @@ tr.click:hover { background: #2c2f3a !important; }
 #back { padding: 4px 9px; }
 #settings .row { display: flex; align-items: center; gap: 8px; }
 #testNotify { font-size: 11px; padding: 2px 8px; }
+
+body.providers:not(.window) { width: 710px; }
+body.providers.window { min-width: 690px; }
+.providers table { font-variant-numeric: tabular-nums; }
+.providers td.l { max-width: 116px; }
+.providers .interval { background: #738aff0c; cursor: help; }
+.providers th.interval { color: #abbcff; }
+.providers .interval + td, .providers .interval + th { border-left: 1px solid #39393f; }
