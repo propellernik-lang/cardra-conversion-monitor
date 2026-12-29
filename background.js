@@ -96,9 +96,9 @@ const num = (v) => {
 const MAIN_GROUPS = [
   { name: 'providers', agg: 'provider', nameKey: 'provider_name', idKey: 'provider_code' },
   { name: 'currencies', agg: 'currency', nameKey: 'currency_code' },
-  { name: 'merchants', agg: 'merchant', nameKey: 'merchant_name', idKey: 'merchant_id' },
+  { name: 'projects', agg: 'project', nameKey: 'project_name', idKey: 'project_id' },
 ];
-const MERCHANT_GROUPS = [MAIN_GROUPS[0]];
+const PROJECT_GROUPS = [MAIN_GROUPS[0]];
 const DETAIL_GROUPS = [
   MAIN_GROUPS[2],
   { name: 'terminals', agg: 'terminal', nameKey: 'terminal_name', idKey: 'terminal_id' },
@@ -114,7 +114,7 @@ async function fetchTable(params, g, interval = false) {
   const rows = [];
   for (let page = 1; page <= 20; page++) {
     const j = await apiPost('admin/dashboard/aggregation-table', { ...params, aggregation: g.agg, currency: 'usdt', page });
-    if ((interval || g.name === 'merchants') && !Array.isArray(j.data?.items)) throw new Error('Нет данных за интервал');
+    if ((interval || g.name === 'projects') && !Array.isArray(j.data?.items)) throw new Error('Нет данных за интервал');
     if (g.name === 'currencies' && !Array.isArray(j.data?.items)) {
       throw new Error('Нет таблицы валют в ответе Cardra');
     }
@@ -131,7 +131,7 @@ async function fetchTable(params, g, interval = false) {
         name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
         ...(g.name === 'providers' && it.provider_id ? { providerId: it.provider_id } : {}),
         ...(code ? { currencyId: it.currency_id || it.currency?.id } : {}),
-        ...(g.name === 'merchants' ? { merchantId: it.merchant_id || it.merchant?.id } : {}),
+        ...(g.name === 'projects' ? { projectId: it.project_id || it.project?.id } : {}),
         orders: num(it.orders_count),
         payin: interval ? intervalRate(it, 'payin') : num(it.convertion_rate_payin),
         payout: interval ? intervalRate(it, 'payout') : num(it.convertion_rate_payout),
@@ -280,20 +280,20 @@ async function currencyIds(rows) {
 
 async function loadComparisons(range, rows, group) {
   const currency = group.name === 'currencies';
-  const merchant = group.name === 'merchants';
-  const ids = merchant ? {} : await (currency ? currencyIds(rows) : providerIds(rows)).catch(e => {
+  const project = group.name === 'projects';
+  const ids = project ? {} : await (currency ? currencyIds(rows) : providerIds(rows)).catch(e => {
     for (const r of rows) r.comparisonError = e.message;
     return {};
   });
   async function compare(row) {
-    const id = merchant ? row.merchantId : (currency ? row.currencyId : row.providerId) || ids[row.key];
+    const id = project ? row.projectId : (currency ? row.currencyId : row.providerId) || ids[row.key];
     if (!id) {
       row.comparisonError ||= 'Нет идентификатора для фильтра Dashboard';
       return;
     }
     delete row.comparisonError;
     try {
-      const filter = merchant ? { merchant_ids: [id] } : currency ? { currency_ids: [id] } : { provider_ids: [id] };
+      const filter = project ? { project_ids: [id] } : currency ? { currency_ids: [id] } : { provider_ids: [id] };
       const { data } = await apiPost('admin/dashboard/summary', { ...range, ...filter });
       const s = parseSummary(data);
       if (s.orders !== row.orders || s.payin !== row.payin || s.payout !== row.payout) {
@@ -407,16 +407,16 @@ let detailRequest = 0;
 async function refreshDetail(force, now) {
   const request = ++detailRequest;
   const { watch, detail: old } = await chrome.storage.local.get(['watch', 'detail']);
-  if (!watch) return null;
+  if (!watch || watch.kind === 'merchants') return null;
   const kind = watch.kind || 'providers';
-  const merchant = kind === 'merchants';
+  const project = kind === 'projects';
   const mine = old?.key === watch.key && old.kind === kind ? old : null;
   let detail;
   try {
-    const id = merchant ? watch.merchantId : (await providerIds([watch]))[watch.key];
-    if (!id) throw new ApiError('api', merchant ? 'Не найден ID мерчанта' : 'Провайдер не найден в админке');
-    const filter = merchant ? { merchant_ids: [id] } : { provider_ids: [id] };
-    const groups = merchant ? MERCHANT_GROUPS : DETAIL_GROUPS;
+    const id = project ? watch.projectId : (await providerIds([watch]))[watch.key];
+    if (!id) throw new ApiError('api', project ? 'Не найден ID проекта' : 'Провайдер не найден в админке');
+    const filter = project ? { project_ids: [id] } : { provider_ids: [id] };
+    const groups = project ? PROJECT_GROUPS : DETAIL_GROUPS;
     const view = await loadView({ range: dayRange(now), filter, groups, old: mine, force, now });
     detail = { ...view, ...watch, kind };
   } catch (e) {
@@ -457,7 +457,13 @@ function schedule() {
   chrome.alarms.create('poll', { periodInMinutes: POLL_MINUTES, delayInMinutes: 0.1 });
 }
 
-chrome.runtime.onInstalled.addListener(() => { chrome.storage.local.remove(['snap', 'detail', 'cps', 'hist']); schedule(); });
+chrome.runtime.onInstalled.addListener(async () => {
+  const { watch } = await chrome.storage.local.get('watch');
+  const reset = ['snap', 'detail', 'cps', 'hist'];
+  if (watch?.kind === 'merchants') reset.push('watch');
+  await chrome.storage.local.remove(reset);
+  schedule();
+});
 chrome.runtime.onStartup.addListener(schedule);
 chrome.notifications.onClicked.addListener((id) => {
   chrome.notifications.clear(id);
@@ -477,7 +483,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === 'watch') {
     detailRequest++;
-    const watch = { kind: msg.kind, key: msg.key, name: msg.name, merchantId: msg.merchantId, providerId: msg.providerId };
+    const watch = { kind: msg.kind, key: msg.key, name: msg.name, projectId: msg.projectId, providerId: msg.providerId };
     const set = msg.key ? chrome.storage.local.set({ watch }) : chrome.storage.local.remove(['watch', 'detail']);
     set.then(() => (msg.key ? refreshDetail(false, new Date()) : null)).then(() => sendResponse({ ok: true }));
     return true;

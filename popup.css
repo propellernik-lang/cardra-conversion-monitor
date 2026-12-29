@@ -54,3 +54,5 @@ body.linked.window { min-width: 768px; }
 .linkCell button { padding: 2px 5px; font-size: 11px; color: #b6c6ff; }
 .linked td, .linked th { padding-inline: 4px; }
 .linked .l { padding-left: 10px; }
+body.projects td.l, .title { white-space: normal; overflow-wrap: anywhere; }
+body.projects td.l { min-width: 94px; font-size: 12px; }

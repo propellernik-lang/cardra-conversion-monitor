@@ -7,9 +7,9 @@ const normCfg = (c) => {
   return { inWarn, inCrit, outWarn: c.outWarn ?? inWarn, outCrit: c.outCrit ?? inCrit, minOrders: c.minOrders ?? DEFAULTS.minOrders, notify: !!c.notify };
 };
 const TABS = {
-  main: [['providers', 'Провайдеры'], ['currencies', 'Валюты'], ['merchants', 'Мерчанты']],
-  merchants: [['providers', 'Провайдеры']],
-  providers: [['merchants', 'Мерчанты'], ['terminals', 'Терминалы']],
+  main: [['providers', 'Провайдеры'], ['currencies', 'Валюты'], ['projects', 'Проекты']],
+  projects: [['providers', 'Провайдеры']],
+  providers: [['projects', 'Проекты'], ['terminals', 'Терминалы']],
 };
 const IS_WINDOW = new URLSearchParams(location.search).has('window');
 const $ = (id) => document.getElementById(id);
@@ -107,21 +107,23 @@ function render() {
   $('notify').checked = !!cfg.notify;
   $('pop').hidden = IS_WINDOW;
 
+  if (watch?.kind === 'merchants') watch = null;
   const mode = watch ? watch.kind || 'providers' : 'main';
   const view = watch ? (detail && detail.key === watch.key && detail.kind === mode ? detail : null) : snap;
   $('back').hidden = !watch;
-  const subject = mode === 'merchants' ? 'Мерчант' : 'Провайдер';
-  $('back').title = mode === 'merchants' ? 'Ко всем мерчантам' : 'Ко всем провайдерам';
+  const subject = mode === 'projects' ? 'Проект' : 'Провайдер';
+  $('back').title = mode === 'projects' ? 'Ко всем проектам' : 'Ко всем провайдерам';
   $('title').textContent = watch ? subject + ' · ' + watch.name : 'Cardra · конверсия';
   document.title = watch ? `${watch.name} · Cardra` : 'Cardra · конверсия';
   renderTabs(mode);
   const main = mode === 'main';
-  const clickable = tab === 'providers' || tab === 'merchants';
+  const clickable = tab === 'providers' || tab === 'projects';
   const links = main && clickable;
-  const related = tab === 'providers' ? 'Мерчанты' : 'Провайдеры';
+  const related = tab === 'providers' ? 'Проекты' : 'Провайдеры';
   $('links').hidden = !links;
   $('links').textContent = related;
   document.body.classList.toggle('linked', links);
+  document.body.classList.toggle('projects', tab === 'projects');
   document.body.classList.toggle('overview', main);
   for (const th of document.querySelectorAll('th.interval')) {
     th.hidden = !main;
@@ -173,7 +175,7 @@ function render() {
     if (clickable) {
       tr.classList.add('click');
       name.title = r.name + ' · ' + related;
-      const target = { kind: tab, key: r.key, name: r.name, merchantId: r.merchantId, providerId: r.providerId };
+      const target = { kind: tab, key: r.key, name: r.name, projectId: r.projectId, providerId: r.providerId };
       tr.addEventListener('click', () => setWatch(target));
     }
     const rp = p[r.key];
@@ -198,7 +200,7 @@ function render() {
     tbody.append(tr);
   }
   $('empty').hidden = rows.length > 0 || !!tableError;
-  document.querySelector('th.l').textContent = tab === 'currencies' ? 'Валюта' : 'Название';
+  document.querySelector('th.l').textContent = tab === 'currencies' ? 'Валюта' : tab === 'projects' ? 'Проект' : 'Название';
 
   const hm = (t) => timeUTC(new Date(t).getTime());
   const upd = view.updatedAt ? hm(view.updatedAt) : '—';
@@ -236,7 +238,7 @@ async function refresh(force) {
 }
 
 async function setWatch(w) {
-  tab = w ? (w.kind === 'merchants' ? 'providers' : 'merchants') : (watch?.kind || 'providers');
+  tab = w ? (w.kind === 'projects' ? 'providers' : 'projects') : (watch?.kind || 'providers');
   watch = w;
   if (!w) detail = null;
   render();
