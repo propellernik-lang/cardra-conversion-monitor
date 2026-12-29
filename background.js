@@ -96,9 +96,11 @@ const num = (v) => {
 const MAIN_GROUPS = [
   { name: 'providers', agg: 'provider', nameKey: 'provider_name', idKey: 'provider_code' },
   { name: 'currencies', agg: 'currency', nameKey: 'currency_code' },
-];
-const DETAIL_GROUPS = [
   { name: 'merchants', agg: 'merchant', nameKey: 'merchant_name', idKey: 'merchant_id' },
+];
+const MERCHANT_GROUPS = [MAIN_GROUPS[0]];
+const DETAIL_GROUPS = [
+  MAIN_GROUPS[2],
   { name: 'terminals', agg: 'terminal', nameKey: 'terminal_name', idKey: 'terminal_id' },
 ];
 
@@ -112,7 +114,7 @@ async function fetchTable(params, g, interval = false) {
   const rows = [];
   for (let page = 1; page <= 20; page++) {
     const j = await apiPost('admin/dashboard/aggregation-table', { ...params, aggregation: g.agg, currency: 'usdt', page });
-    if (interval && !Array.isArray(j.data?.items)) throw new Error('Нет данных за интервал');
+    if ((interval || g.name === 'merchants') && !Array.isArray(j.data?.items)) throw new Error('Нет данных за интервал');
     if (g.name === 'currencies' && !Array.isArray(j.data?.items)) {
       throw new Error('Нет таблицы валют в ответе Cardra');
     }
@@ -129,6 +131,7 @@ async function fetchTable(params, g, interval = false) {
         name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
         ...(g.name === 'providers' && it.provider_id ? { providerId: it.provider_id } : {}),
         ...(code ? { currencyId: it.currency_id || it.currency?.id } : {}),
+        ...(g.name === 'merchants' ? { merchantId: it.merchant_id || it.merchant?.id } : {}),
         orders: num(it.orders_count),
         payin: interval ? intervalRate(it, 'payin') : num(it.convertion_rate_payin),
         payout: interval ? intervalRate(it, 'payout') : num(it.convertion_rate_payout),
@@ -171,8 +174,8 @@ async function loadTables(view, params, groups) {
     try {
       view[g.name] = await fetchTable(params, g);
     } catch (error) {
-      if (g.name !== 'currencies') throw error;
-      view.currencyError = error.message;
+      if (groups !== MAIN_GROUPS || g.name === 'providers') throw error;
+      (view.tableErrors ||= {})[g.name] = error.message;
     }
   }
 }
@@ -210,8 +213,8 @@ async function loadView({ range, filter, groups, old, force, now }) {
   const s = (await apiPost('admin/dashboard/summary', params)).data;
   const updatedAt = s.updated_at || null;
   const same = old && old.summary && !old.error && old.range && old.range.date_from === range.date_from;
-  const needsCurrencies = groups === MAIN_GROUPS && !old?.currencies;
-  if (!force && same && !needsCurrencies && old.updatedAt === updatedAt) {
+  const needsTables = groups === MAIN_GROUPS && groups.some(g => !old?.[g.name]);
+  if (!force && same && !needsTables && old.updatedAt === updatedAt) {
     const cached = { ...old, checkedAt: now.getTime() };
     if (groups === MAIN_GROUPS) await loadMetrics(cached);
     return cached;
@@ -277,19 +280,20 @@ async function currencyIds(rows) {
 
 async function loadComparisons(range, rows, group) {
   const currency = group.name === 'currencies';
-  const ids = await (currency ? currencyIds(rows) : providerIds(rows)).catch(e => {
+  const merchant = group.name === 'merchants';
+  const ids = merchant ? {} : await (currency ? currencyIds(rows) : providerIds(rows)).catch(e => {
     for (const r of rows) r.comparisonError = e.message;
     return {};
   });
   async function compare(row) {
-    const id = (currency ? row.currencyId : row.providerId) || ids[row.key];
+    const id = merchant ? row.merchantId : (currency ? row.currencyId : row.providerId) || ids[row.key];
     if (!id) {
       row.comparisonError ||= 'Нет идентификатора для фильтра Dashboard';
       return;
     }
     delete row.comparisonError;
     try {
-      const filter = currency ? { currency_ids: [id] } : { provider_ids: [id] };
+      const filter = merchant ? { merchant_ids: [id] } : currency ? { currency_ids: [id] } : { provider_ids: [id] };
       const { data } = await apiPost('admin/dashboard/summary', { ...range, ...filter });
       const s = parseSummary(data);
       if (s.orders !== row.orders || s.payin !== row.payin || s.payout !== row.payout) {
@@ -399,22 +403,29 @@ function refresh(force) {
   return running;
 }
 
+let detailRequest = 0;
 async function refreshDetail(force, now) {
+  const request = ++detailRequest;
   const { watch, detail: old } = await chrome.storage.local.get(['watch', 'detail']);
   if (!watch) return null;
-  const mine = old && old.key === watch.key ? old : null;
+  const kind = watch.kind || 'providers';
+  const merchant = kind === 'merchants';
+  const mine = old?.key === watch.key && old.kind === kind ? old : null;
+  let detail;
   try {
-    const id = (await providerIds([watch]))[watch.key];
-    if (!id) throw new ApiError('api', 'Провайдер не найден в админке');
-    const view = await loadView({ range: dayRange(now), filter: { provider_ids: [id] }, groups: DETAIL_GROUPS, old: mine, force, now });
-    const detail = { ...view, key: watch.key, name: watch.name };
-    await chrome.storage.local.set({ detail });
-    return detail;
+    const id = merchant ? watch.merchantId : (await providerIds([watch]))[watch.key];
+    if (!id) throw new ApiError('api', merchant ? 'Не найден ID мерчанта' : 'Провайдер не найден в админке');
+    const filter = merchant ? { merchant_ids: [id] } : { provider_ids: [id] };
+    const groups = merchant ? MERCHANT_GROUPS : DETAIL_GROUPS;
+    const view = await loadView({ range: dayRange(now), filter, groups, old: mine, force, now });
+    detail = { ...view, ...watch, kind };
   } catch (e) {
     const error = { kind: e.kind || 'unknown', message: e.message || String(e), at: Date.now() };
-    await chrome.storage.local.set({ detail: { ...(mine || {}), key: watch.key, name: watch.name, error } });
-    return null;
+    detail = { ...(mine || {}), ...watch, kind, error };
   }
+  if (request !== detailRequest) return null;
+  await chrome.storage.local.set({ detail });
+  return detail;
 }
 
 async function doRefresh(force) {
@@ -450,7 +461,7 @@ chrome.runtime.onInstalled.addListener(() => { chrome.storage.local.remove(['sna
 chrome.runtime.onStartup.addListener(schedule);
 chrome.notifications.onClicked.addListener((id) => {
   chrome.notifications.clear(id);
-  chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 740, height: 680 });
+  chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 810, height: 680 });
 });
 chrome.alarms.onAlarm.addListener((a) => { if (a.name === 'poll') refresh(false); });
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -465,8 +476,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return false;
   }
   if (msg.type === 'watch') {
-    // Открыть детали провайдера (key = код провайдера) или вернуться к общему виду (key пустой).
-    const set = msg.key ? chrome.storage.local.set({ watch: { key: msg.key, name: msg.name } }) : chrome.storage.local.remove(['watch', 'detail']);
+    detailRequest++;
+    const watch = { kind: msg.kind, key: msg.key, name: msg.name, merchantId: msg.merchantId, providerId: msg.providerId };
+    const set = msg.key ? chrome.storage.local.set({ watch }) : chrome.storage.local.remove(['watch', 'detail']);
     set.then(() => (msg.key ? refreshDetail(false, new Date()) : null)).then(() => sendResponse({ ok: true }));
     return true;
   }

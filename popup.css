@@ -48,3 +48,9 @@ body.overview.window { min-width: 690px; }
 .overview .interval { background: #738aff0c; cursor: help; }
 .overview th.interval { color: #abbcff; }
 .overview .interval + td, .overview .interval + th { border-left: 1px solid #39393f; }
+
+body.linked:not(.window) { width: 786px; }
+body.linked.window { min-width: 768px; }
+.linkCell button { padding: 2px 5px; font-size: 11px; color: #b6c6ff; }
+.linked td, .linked th { padding-inline: 4px; }
+.linked .l { padding-left: 10px; }

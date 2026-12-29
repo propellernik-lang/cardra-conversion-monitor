@@ -7,8 +7,9 @@ const normCfg = (c) => {
   return { inWarn, inCrit, outWarn: c.outWarn ?? inWarn, outCrit: c.outCrit ?? inCrit, minOrders: c.minOrders ?? DEFAULTS.minOrders, notify: !!c.notify };
 };
 const TABS = {
-  main: [['providers', 'Провайдеры'], ['currencies', 'Валюты']],
-  detail: [['merchants', 'Мерчанты'], ['terminals', 'Терминалы']],
+  main: [['providers', 'Провайдеры'], ['currencies', 'Валюты'], ['merchants', 'Мерчанты']],
+  merchants: [['providers', 'Провайдеры']],
+  providers: [['merchants', 'Мерчанты'], ['terminals', 'Терминалы']],
 };
 const IS_WINDOW = new URLSearchParams(location.search).has('window');
 const $ = (id) => document.getElementById(id);
@@ -106,14 +107,21 @@ function render() {
   $('notify').checked = !!cfg.notify;
   $('pop').hidden = IS_WINDOW;
 
-  const mode = watch ? 'detail' : 'main';
-  const view = watch ? (detail && detail.key === watch.key ? detail : null) : snap;
+  const mode = watch ? watch.kind || 'providers' : 'main';
+  const view = watch ? (detail && detail.key === watch.key && detail.kind === mode ? detail : null) : snap;
   $('back').hidden = !watch;
-  $('title').textContent = watch ? watch.name : 'Cardra · конверсия';
+  const subject = mode === 'merchants' ? 'Мерчант' : 'Провайдер';
+  $('back').title = mode === 'merchants' ? 'Ко всем мерчантам' : 'Ко всем провайдерам';
+  $('title').textContent = watch ? subject + ' · ' + watch.name : 'Cardra · конверсия';
   document.title = watch ? `${watch.name} · Cardra` : 'Cardra · конверсия';
   renderTabs(mode);
   const main = mode === 'main';
-  const clickable = main && tab === 'providers';
+  const clickable = tab === 'providers' || tab === 'merchants';
+  const links = main && clickable;
+  const related = tab === 'providers' ? 'Мерчанты' : 'Провайдеры';
+  $('links').hidden = !links;
+  $('links').textContent = related;
+  document.body.classList.toggle('linked', links);
   document.body.classList.toggle('overview', main);
   for (const th of document.querySelectorAll('th.interval')) {
     th.hidden = !main;
@@ -126,8 +134,8 @@ function render() {
 
   const err = $('error');
   err.hidden = true; err.textContent = '';
-  const currencyError = tab === 'currencies' && view?.currencyError;
-  const e = view?.error || snap?.error || (currencyError && { kind: 'api', message: 'Валюты: ' + currencyError });
+  const tableError = view?.tableErrors?.[tab];
+  const e = view?.error || snap?.error || (tableError && { kind: 'api', message: tableError });
   if (e) {
     err.hidden = false;
     err.append(e.message + '. ');
@@ -164,8 +172,9 @@ function render() {
     const name = cell(r.name, 'l'); name.title = r.name;
     if (clickable) {
       tr.classList.add('click');
-      name.title = `${r.name}: открыть детали`;
-      tr.addEventListener('click', () => setWatch({ key: r.key, name: r.name }));
+      name.title = r.name + ' · ' + related;
+      const target = { kind: tab, key: r.key, name: r.name, merchantId: r.merchantId, providerId: r.providerId };
+      tr.addEventListener('click', () => setWatch(target));
     }
     const rp = p[r.key];
     tr.append(
@@ -178,9 +187,17 @@ function render() {
       main ? adminDelta(cell(''), r.comparison?.payout, r.comparisonError) : deltaCell(r.payout, rp && rp.payout, 'out'),
       ...(main ? [intervalCell(view, r, 'out')] : []),
     );
+    if (links) {
+      const td = cell('', 'linkCell');
+      const button = document.createElement('button');
+      button.textContent = 'Открыть →';
+      button.title = related + ' · ' + r.name;
+      td.append(button);
+      tr.append(td);
+    }
     tbody.append(tr);
   }
-  $('empty').hidden = rows.length > 0 || !!currencyError;
+  $('empty').hidden = rows.length > 0 || !!tableError;
   document.querySelector('th.l').textContent = tab === 'currencies' ? 'Валюта' : 'Название';
 
   const hm = (t) => timeUTC(new Date(t).getTime());
@@ -193,8 +210,8 @@ function render() {
     : (windows.delayed ? 'Последний интервал пуст. Предыдущие интервалы: ' : 'Δ 5 мин: ') + timeUTC(end - 300000) + '–' + timeUTC(end) + ' к ' +
     timeUTC(end - 600000) + '–' + timeUTC(end - 300000) + ' UTC, в п.п. Наведите на значение для деталей';
   const cmp = main ? 'Админка: к прошлому периоду · ' + intervals : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
-  const what = watch ? `Данные админки по провайдеру ${watch.name} за сегодня (UTC)` : 'Данные админки за сегодня (UTC)';
-  const hint = clickable ? ' · нажмите на провайдера, чтобы открыть его детали' : '';
+  const what = watch ? `${subject} ${watch.name} · заказы за сегодня (UTC)` : 'Данные админки за сегодня (UTC)';
+  const hint = clickable ? ' · нажмите на строку для просмотра связей по заказам за сегодня' : '';
   $('footer').textContent = `${what}, пересчёт в ${upd} UTC, следующий ~${next} UTC · ${cmp}${hint}`;
 }
 
@@ -219,10 +236,11 @@ async function refresh(force) {
 }
 
 async function setWatch(w) {
+  tab = w ? (w.kind === 'merchants' ? 'providers' : 'merchants') : (watch?.kind || 'providers');
   watch = w;
   if (!w) detail = null;
   render();
-  await send({ type: 'watch', key: w ? w.key : null, name: w ? w.name : null });
+  await send({ type: 'watch', ...w });
   await load();
 }
 
@@ -230,7 +248,7 @@ $('back').addEventListener('click', () => setWatch(null));
 $('refresh').addEventListener('click', () => refresh(true));
 $('gear').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
 $('pop').addEventListener('click', async () => {
-  await chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 740, height: 680 });
+  await chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 810, height: 680 });
   window.close();
 });
 $('testNotify').addEventListener('click', () => send({ type: 'testNotify' }));
