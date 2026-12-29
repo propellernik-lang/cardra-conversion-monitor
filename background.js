@@ -122,6 +122,7 @@ async function fetchTable(params, g) {
       rows.push({
         key: code || String((g.idKey && it[g.idKey]) || it[g.nameKey] || '?'),
         name: code || String(it[g.nameKey] || (g.idKey && it[g.idKey]) || '?'),
+        ...(g.name === 'providers' && it.provider_id ? { providerId: it.provider_id } : {}),
         orders: num(it.orders_count),
         payin: num(it.convertion_rate_payin),
         payout: num(it.convertion_rate_payout),
@@ -134,7 +135,10 @@ async function fetchTable(params, g) {
 }
 
 function parseSummary(s) {
-  const f = (o) => ({ value: num(o && o.value), delta: num(o && o.delta_percent) });
+  const f = (o) => {
+    const delta = parseFloat(o?.delta_percent);
+    return { value: num(o?.value), delta: Number.isFinite(delta) ? delta : null };
+  };
   const oc = f(s.orders_count); const pi = f(s.convertion_payin); const po = f(s.convertion_payout);
   return { orders: oc.value, ordersDelta: oc.delta, payin: pi.value, payinDelta: pi.delta, payout: po.value, payoutDelta: po.delta };
 }
@@ -184,25 +188,51 @@ async function loadView({ range, filter, groups, old, force, now }) {
   const updatedAt = s.updated_at || null;
   const same = old && old.summary && !old.error && old.range && old.range.date_from === range.date_from;
   const needsCurrencies = groups === MAIN_GROUPS && !old?.currencies;
-  if (!force && same && !needsCurrencies && old.updatedAt === updatedAt) return { ...old, checkedAt: now.getTime() };
+  const needsComparison = groups === MAIN_GROUPS && old?.providers?.some(r => !r.comparison);
+  if (!force && same && !needsComparison && !needsCurrencies && old.updatedAt === updatedAt) return { ...old, checkedAt: now.getTime() };
   const view = { range, checkedAt: now.getTime(), updatedAt, summary: parseSummary(s), prev: null, error: null };
   await loadTables(view, params, groups);
   let candidate = null;
   if (same) candidate = old.updatedAt !== updatedAt ? compact(old, groups) : (old.prev || null);
   if (prevIsFresh(candidate, updatedAt)) view.prev = candidate;
   else { try { view.prev = await fetchEarlier(range, filter, groups, updatedAt); } catch (e) { view.prev = null; } }
+  if (groups === MAIN_GROUPS) await loadComparisons(view);
   return view;
 }
 
-async function providerId(code) {
-  let { provIds } = await chrome.storage.local.get('provIds');
-  if (!provIds || !provIds[code]) {
-    const j = await apiPost('admin/providers/list', { page: 1, page_size: 100 });
-    const items = (j.data && (j.data.items || j.data)) || [];
-    provIds = Object.fromEntries(items.map((p) => [String(p.provider_code), p.id]));
-    await chrome.storage.local.set({ provIds });
+async function providerIds(rows) {
+  const { provIds = {} } = await chrome.storage.local.get('provIds');
+  const ids = { ...provIds };
+  for (const r of rows) if (r.providerId) ids[r.key] = r.providerId;
+  const missing = () => rows.some(r => !ids[r.key]);
+  for (let page = 1; missing() && page <= 20; page++) {
+    const j = await apiPost('admin/providers/list', { page, page_size: 100 });
+    const items = j.data?.items || j.data || [];
+    for (const p of items) ids[String(p.provider_code)] = p.id;
+    const meta = j.meta?.pagination;
+    if (!items.length || !meta || page * (meta.page_size || items.length) >= meta.total) break;
   }
-  return provIds[code] || null;
+  if (rows.some(r => ids[r.key] !== provIds[r.key])) await chrome.storage.local.set({ provIds: ids });
+  return ids;
+}
+
+// Используем те же карточки Dashboard, что и при выборе провайдера в админке.
+async function loadComparisons(view) {
+  const rows = view.providers;
+  const ids = await providerIds(rows).catch(() => ({}));
+  async function compare(row) {
+    const id = row.providerId || ids[row.key];
+    if (!id) return;
+    try {
+      const { data } = await apiPost('admin/dashboard/summary', { ...view.range, provider_ids: [id] });
+      const s = parseSummary(data);
+      if (s.orders !== row.orders || s.payin !== row.payin || s.payout !== row.payout) return;
+      row.comparison = { payin: s.payinDelta, payout: s.payoutDelta };
+    } catch { /* При сбое оставляем прочерк и повторяем запрос при следующей проверке. */ }
+  }
+  for (let i = 0; i < rows.length; i += 3) {
+    await Promise.all(rows.slice(i, i + 3).map(compare));
+  }
 }
 
 const round2 = (v) => Math.round(v * 100) / 100;
@@ -305,7 +335,7 @@ async function refreshDetail(force, now) {
   if (!watch) return null;
   const mine = old && old.key === watch.key ? old : null;
   try {
-    const id = await providerId(watch.key);
+    const id = (await providerIds([watch]))[watch.key];
     if (!id) throw new ApiError('api', 'Провайдер не найден в админке');
     const view = await loadView({ range: dayRange(now), filter: { provider_ids: [id] }, groups: DETAIL_GROUPS, old: mine, force, now });
     const detail = { ...view, key: watch.key, name: watch.name };

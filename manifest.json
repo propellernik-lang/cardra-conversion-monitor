@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Cardra Conversion Monitor",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "description": "Конверсия pay-in / pay-out по провайдерам, методам и валютам из Dashboard админки Cardra.",
   "permissions": ["alarms", "storage", "scripting", "notifications"],
   "host_permissions": ["https://cardra.com/*"],

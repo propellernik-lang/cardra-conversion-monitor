@@ -31,8 +31,8 @@ function fillDelta(el, cur, prev, baseCls, warn, crit) {
   el.title = '';
   if (!has(cur) || !has(prev)) { el.textContent = '·'; el.classList.add('muted'); el.title = 'Нет данных для сравнения'; return; }
   const d = Math.round((cur - prev) * 100) / 100;
-  if (d === 0) { el.textContent = '● 0%'; el.classList.add('muted'); return; }
-  el.textContent = (d > 0 ? '▲ +' : '▼ −') + Math.abs(d) + '%';
+  if (d === 0) { el.textContent = '● 0 п.п.'; el.classList.add('muted'); return; }
+  el.textContent = (d > 0 ? '▲ +' : '▼ −') + Math.abs(d) + ' п.п.';
   el.classList.add(d > 0 ? 'up' : d <= -crit ? 'crit' : d <= -warn ? 'warn' : 'muted');
   el.title = `Было ${prev}%, стало ${cur}%`;
 }
@@ -48,6 +48,14 @@ function deltaCell(cur, prev, kind) {
   const td = document.createElement('td');
   fillDelta(td, cur, prev, 'd', cfg[kind + 'Warn'], cfg[kind + 'Crit']);
   return td;
+}
+
+function adminDelta(el, d) {
+  el.className = el.tagName === 'TD' ? 'd' : 'delta';
+  el.classList.add(!has(d) || d === 0 ? 'muted' : d > 0 ? 'up' : 'crit');
+  el.textContent = has(d) ? (d > 0 ? '▲ ' : d < 0 ? '▼ ' : '') + Math.abs(d).toFixed(2) + '%' : '—';
+  el.title = has(d) ? 'Изменение к прошлому периоду по данным Dashboard' : 'Нет данных для сравнения';
+  return el;
 }
 
 function renderTabs(mode) {
@@ -76,6 +84,11 @@ function render() {
   $('title').textContent = watch ? watch.name : 'Cardra · конверсия';
   document.title = watch ? `${watch.name} · Cardra` : 'Cardra · конверсия';
   renderTabs(mode);
+  const clickable = mode === 'main' && tab === 'providers';
+  for (const th of document.querySelectorAll('th.change')) {
+    th.textContent = clickable ? 'К прошлому' : 'за 5 мин';
+    th.title = clickable ? 'К прошлому периоду в Dashboard' : 'В процентных пунктах';
+  }
 
   const err = $('error');
   err.hidden = true; err.textContent = '';
@@ -105,18 +118,12 @@ function render() {
   $('payout').textContent = pct(s.payout);
   $('orders').textContent = s.orders.toLocaleString('ru-RU');
   // В карточках то же изменение, что показывает админка (к прошлому периоду).
-  const adminDelta = (el, d) => {
-    el.className = 'delta ' + (d > 0 ? 'up' : d < 0 ? 'down' : 'muted');
-    el.textContent = (d > 0 ? '▲ ' : d < 0 ? '▼ ' : '') + Math.abs(d) + '%';
-    el.title = 'Как в админке: к прошлому периоду';
-  };
   adminDelta($('payinDelta'), s.payinDelta);
   adminDelta($('payoutDelta'), s.payoutDelta);
   adminDelta($('ordersDelta'), s.ordersDelta);
 
   const rows = view[tab] || [];
   const p = (prev && prev[tab]) || {};
-  const clickable = mode === 'main' && tab === 'providers';
   for (const r of rows) {
     const tr = document.createElement('tr');
     if (r.orders < cfg.minOrders) tr.classList.add('small');
@@ -131,9 +138,9 @@ function render() {
       name,
       cell(r.orders.toLocaleString('ru-RU')),
       cell(pct(r.payin)),
-      deltaCell(r.payin, rp && rp.payin, 'in'),
+      clickable ? adminDelta(cell(''), r.comparison?.payin) : deltaCell(r.payin, rp && rp.payin, 'in'),
       cell(pct(r.payout), !r.payout ? 'muted' : ''),
-      deltaCell(r.payout, rp && rp.payout, 'out'),
+      clickable ? adminDelta(cell(''), r.comparison?.payout) : deltaCell(r.payout, rp && rp.payout, 'out'),
     );
     tbody.append(tr);
   }
@@ -143,7 +150,7 @@ function render() {
   const hm = (t) => new Date(t).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
   const upd = view.updatedAt ? hm(view.updatedAt) : '—';
   const next = view.updatedAt ? hm(new Date(view.updatedAt).getTime() + STEP_MIN * 60e3) : '—';
-  const cmp = prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
+  const cmp = clickable ? 'изменения к прошлому периоду по данным Dashboard' : prev && prev[tab] && Object.keys(p).length ? `стрелки в таблице: изменение с ${hm(prev.updatedAt)}, в п.п.` : 'стрелки появятся после следующего пересчёта';
   const what = watch ? `Данные админки по провайдеру ${watch.name} за сегодня (UTC)` : 'Данные админки за сегодня (UTC)';
   const hint = clickable ? ' · нажмите на провайдера, чтобы открыть его детали' : '';
   $('footer').textContent = `${what}, пересчёт в ${upd}, следующий ~${next} · ${cmp}${hint}`;
