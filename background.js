@@ -191,18 +191,19 @@ async function fetchEarlier(range, filter, groups, updatedAt) {
 }
 
 // Два полных окна по времени пересчёта Dashboard, включая переход через полночь.
-async function groupWindows(updatedAt, group) {
+async function groupWindows(updatedAt, group, minutes) {
   const end = Math.floor(Date.parse(updatedAt) / STEP_MS) * STEP_MS;
   if (!Number.isFinite(end)) return null;
+  const span = minutes * 60000;
   async function read(until) {
-    const params = { date_from: iso(new Date(until - STEP_MS)), date_to: iso(new Date(until - 1000)) };
+    const params = { date_from: iso(new Date(until - span)), date_to: iso(new Date(until - 1000)) };
     const rows = await fetchTable(params, group, true);
     return Object.fromEntries(rows.map(r => [r.key, r]));
   }
-  const [before, current] = await Promise.all([read(end - STEP_MS), read(end)]);
+  const [before, current] = await Promise.all([read(end - span), read(end)]);
   if (!Object.keys(current).length && Object.keys(before).length) {
-    const earlier = await read(end - 2 * STEP_MS);
-    if (Object.keys(earlier).length) return { end: end - STEP_MS, before: earlier, current: before, delayed: true };
+    const earlier = await read(end - 2 * span);
+    if (Object.keys(earlier).length) return { end: end - span, before: earlier, current: before, delayed: true };
   }
   return { end, before, current, incomplete: !Object.keys(before).length || !Object.keys(current).length };
 }
@@ -247,13 +248,18 @@ async function providerIds(rows) {
 
 // Независимые интервалы и карточки Dashboard для каждой вкладки.
 async function loadMetrics(view) {
-  view.intervals = { ...view.intervals };
+  const { cfg } = await chrome.storage.local.get('cfg');
+  const periods = [5, ...[15, 30, 60].filter(m => cfg?.extraMinutes?.includes(m))];
+  const previous = view.intervals;
+  view.intervals = {};
   for (const group of MAIN_GROUPS) {
     const rows = view[group.name];
     if (!rows?.length) continue;
-    const old = view.intervals[group.name];
-    if (!old || old.delayed || old.incomplete) {
-      view.intervals[group.name] = await groupWindows(view.updatedAt, group).catch(() => old || null);
+    const windows = view.intervals[group.name] = {};
+    for (const minutes of periods) {
+      const old = previous?.[group.name]?.[minutes];
+      windows[minutes] = old && !old.delayed && !old.incomplete ? old :
+        await groupWindows(view.updatedAt, group, minutes).catch(() => old || null);
     }
     const missing = rows.filter(row => !row.comparison);
     if (missing.length) await loadComparisons(view.range, missing, group);

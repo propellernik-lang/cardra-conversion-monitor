@@ -1,10 +1,11 @@
 const DEFAULTS = { inWarn: 1, inCrit: 3, outWarn: 1, outCrit: 3, minOrders: 30 };
 const STEP_MIN = 5;
+const EXTRA = [15, 30, 60];
 const normCfg = (c) => {
   c = c || {};
   const inWarn = c.inWarn ?? c.dropWarn ?? DEFAULTS.inWarn;
   const inCrit = c.inCrit ?? c.dropCrit ?? DEFAULTS.inCrit;
-  return { inWarn, inCrit, outWarn: c.outWarn ?? inWarn, outCrit: c.outCrit ?? inCrit, minOrders: c.minOrders ?? DEFAULTS.minOrders, notify: !!c.notify };
+  return { extraMinutes: EXTRA.filter(m => c.extraMinutes?.includes(m)), inWarn, inCrit, outWarn: c.outWarn ?? inWarn, outCrit: c.outCrit ?? inCrit, minOrders: c.minOrders ?? DEFAULTS.minOrders, notify: !!c.notify };
 };
 const TABS = {
   main: [['providers', 'Провайдеры'], ['currencies', 'Валюты'], ['projects', 'Проекты']],
@@ -61,28 +62,45 @@ function adminDelta(el, d, error) {
 
 const timeUTC = t => new Date(t).toISOString().slice(11, 16);
 
-function intervalCell(view, row, kind) {
-  const windows = view.intervals?.[tab];
+function intervalValue(view, row, kind, minutes) {
+  const windows = view.intervals?.[tab]?.[minutes];
   const prev = view.prev?.[tab]?.[row.key];
   const key = row.key;
   const field = kind === 'in' ? 'payin' : 'payout';
-  if ((!windows || windows.incomplete) && prev &&
-      Math.abs(Date.parse(view.updatedAt) - Date.parse(view.prev.updatedAt) - STEP_MIN * 60000) < 30000) {
+  if (minutes === STEP_MIN && (!windows || windows.incomplete) && prev &&
+      Math.abs(Date.parse(view.updatedAt) - Date.parse(view.prev.updatedAt) - minutes * 60000) < 30000) {
     const td = deltaCell(row[field], prev[field], kind);
-    td.classList.add('interval');
     td.textContent += '*';
     td.title = 'Нет пары интервалов. Дневная конверсия за два пересчёта. ' + td.title;
     return td;
   }
   const a = windows?.before[key], b = windows?.current[key];
   const td = deltaCell(b?.[field], a?.[field], kind);
-  td.classList.add('interval');
   if (!has(a?.[field]) || !has(b?.[field])) td.textContent = '—';
+  if (windows?.delayed) td.textContent += '†';
   if (windows) {
-    const mid = windows.end - STEP_MIN * 60000;
-    const describe = (start, row) => timeUTC(start) + '–' + timeUTC(start + STEP_MIN * 60000)
+    const mid = windows.end - minutes * 60000;
+    const describe = (start, row) => timeUTC(start) + '–' + timeUTC(start + minutes * 60000)
       + ' UTC: ' + pct(row?.[field]) + ' · всего заказов: ' + (row?.orders || 0);
-    td.title = describe(mid - STEP_MIN * 60000, a) + '\n' + describe(mid, b);
+    td.title = describe(mid - minutes * 60000, a) + '\n' + describe(mid, b);
+  }
+  return td;
+}
+
+function intervalCell(view, row, kind) {
+  const td = cell('', 'd interval');
+  for (const minutes of [STEP_MIN, ...cfg.extraMinutes]) {
+    const value = intervalValue(view, row, kind, minutes);
+    const line = document.createElement('div');
+    line.className = 'periodLine ' + value.className;
+    line.title = value.title;
+    if (cfg.extraMinutes.length) {
+      const label = document.createElement('span');
+      label.textContent = minutes + 'м';
+      line.append(label);
+    }
+    line.append(value.textContent);
+    td.append(line);
   }
   return td;
 }
@@ -101,10 +119,14 @@ function renderTabs(mode) {
   }
 }
 
-function render() {
+function fillSettings() {
+  for (const m of EXTRA) $('extra' + m).checked = cfg.extraMinutes.includes(m);
   for (const k of ['inWarn', 'inCrit', 'outWarn', 'outCrit']) $(k).value = cfg[k];
   $('minOrders').value = cfg.minOrders;
   $('notify').checked = !!cfg.notify;
+}
+
+function render() {
   $('pop').hidden = IS_WINDOW;
 
   if (watch?.kind === 'merchants') watch = null;
@@ -127,7 +149,8 @@ function render() {
   document.body.classList.toggle('overview', main);
   for (const th of document.querySelectorAll('th.interval')) {
     th.hidden = !main;
-    th.title = 'Последние полные 5 минут к предыдущим 5 минутам, в процентных пунктах';
+    th.textContent = cfg.extraMinutes.length ? 'Δ за период' : 'Δ 5 мин';
+    th.title = 'Изменение к предыдущему интервалу той же длины, в процентных пунктах';
   }
   for (const th of document.querySelectorAll('th.change')) {
     th.textContent = main ? 'Админка' : 'за 5 мин';
@@ -205,9 +228,14 @@ function render() {
   const hm = (t) => timeUTC(new Date(t).getTime());
   const upd = view.updatedAt ? hm(view.updatedAt) : '—';
   const next = view.updatedAt ? hm(new Date(view.updatedAt).getTime() + STEP_MIN * 60e3) : '—';
-  const windows = view.intervals?.[tab];
+  const windows = view.intervals?.[tab]?.[STEP_MIN];
   const end = windows?.end;
-  const intervals = !end || windows.incomplete
+  const delayed = Object.values(view.intervals?.[tab] || {}).some(w => w?.delayed);
+  const intervals = cfg.extraMinutes.length
+    ? 'Δ в п.п. к предыдущему интервалу той же длины. Наведите для деталей. — нет данных' +
+      (delayed ? ' · † предыдущая пара интервалов' : '') +
+      (!end || windows.incomplete ? ' · * изменение дневной конверсии за 5 минут' : '')
+    : !end || windows.incomplete
     ? 'Нет пары интервалов. * Изменение дневной конверсии за 5 минут, в п.п.'
     : (windows.delayed ? 'Последний интервал пуст. Предыдущие интервалы: ' : 'Δ 5 мин: ') + timeUTC(end - 300000) + '–' + timeUTC(end) + ' к ' +
     timeUTC(end - 600000) + '–' + timeUTC(end - 300000) + ' UTC, в п.п. Наведите на значение для деталей';
@@ -248,7 +276,7 @@ async function setWatch(w) {
 
 $('back').addEventListener('click', () => setWatch(null));
 $('refresh').addEventListener('click', () => refresh(true));
-$('gear').addEventListener('click', () => { $('settings').hidden = !$('settings').hidden; });
+$('gear').addEventListener('click', () => { if ($('settings').hidden) fillSettings(); $('settings').hidden = !$('settings').hidden; });
 $('pop').addEventListener('click', async () => {
   await chrome.windows.create({ url: chrome.runtime.getURL('popup.html?window=1'), type: 'popup', width: 810, height: 680 });
   window.close();
@@ -259,15 +287,18 @@ $('save').addEventListener('click', async () => {
   for (const k of ['inWarn', 'inCrit', 'outWarn', 'outCrit']) cfg[k] = Math.abs(n(k, DEFAULTS[k]));
   cfg.minOrders = n('minOrders', DEFAULTS.minOrders);
   cfg.notify = $('notify').checked;
+  cfg.extraMinutes = EXTRA.filter(m => $('extra' + m).checked);
   await chrome.storage.local.set({ cfg: { ...cfg } });
   $('settings').hidden = true;
+  render();
   await refresh(false);
 });
 chrome.storage.onChanged.addListener((ch) => {
+  if (ch.cfg) cfg = normCfg(ch.cfg.newValue);
   if (ch.snap) snap = ch.snap.newValue || null;
   if (ch.detail) detail = ch.detail.newValue || null;
   if (ch.watch) watch = ch.watch.newValue || null;
-  if (ch.snap || ch.detail || ch.watch) render();
+  if (ch.cfg || ch.snap || ch.detail || ch.watch) render();
 });
 
 load().then(() => { if (!snap || !snap.checkedAt || Date.now() - snap.checkedAt > 60e3) refresh(false); });

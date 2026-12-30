@@ -56,3 +56,11 @@ body.linked.window { min-width: 768px; }
 .linked .l { padding-left: 10px; }
 body.projects td.l, .title { white-space: normal; overflow-wrap: anywhere; }
 body.projects td.l { min-width: 94px; font-size: 12px; }
+
+.periods { display:flex; flex-wrap:wrap; align-items:center; gap:8px 16px; }
+.periods label { cursor:pointer; }
+.periods input { margin:0; accent-color:#6a89ff; }
+.periodLine { display:flex; justify-content:space-between; gap:6px; align-items:baseline; line-height:1.55; }
+.periodLine:only-child { justify-content:flex-end; }
+.periodLine span { color:#abbcff; font-size:11px; }
+.periodLine.crit { font-weight:600; }
